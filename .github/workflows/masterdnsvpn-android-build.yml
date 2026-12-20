@@ -1,9 +1,11 @@
+
 name: MasterDnsVPN Android Client Build
+
 on:
   workflow_dispatch:
     inputs:
-      upstream_ref:
-        description: MasterDnsVPN branch, tag, or commit
+      source_ref:
+        description: Branch, tag, or commit to build
         required: true
         default: main
         type: string
@@ -12,9 +14,36 @@ permissions:
   contents: read
 
 jobs:
+  test:
+    name: Test MasterDnsVPN source
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_ref }}
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Download dependencies
+        run: go mod download
+
+      - name: Run Go tests
+        run: go test ./...
+
+      - name: Verify Go source
+        run: go vet ./...
+
   build:
     name: Build ${{ matrix.abi }}
     runs-on: ubuntu-24.04
+    needs: test
+
     strategy:
       fail-fast: false
       matrix:
@@ -22,70 +51,81 @@ jobs:
           - abi: arm64-v8a
             goarch: arm64
             expected_machine: AArch64
+            compiler: aarch64-linux-android24-clang
             output: masterdnsvpn-client-arm64-v8a
 
           - abi: armeabi-v7a
             goarch: arm
             goarm: "7"
             expected_machine: ARM
+            compiler: armv7a-linux-androideabi24-clang
             output: masterdnsvpn-client-armeabi-v7a
 
     steps:
-      - name: Checkout MasterDnsVPN source
-        uses: actions/checkout@v6
+      - name: Checkout repository
+        uses: actions/checkout@v4
         with:
-          repository: masterking32/MasterDnsVPN
-          ref: ${{ inputs.upstream_ref }}
-          path: masterdnsvpn
-          fetch-depth: 1
+          ref: ${{ inputs.source_ref }}
 
       - name: Set up Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@v5
         with:
-          go-version-file: masterdnsvpn/go.mod
+          go-version-file: go.mod
           cache: true
-          cache-dependency-path: masterdnsvpn/go.sum
 
-      - name: Display build environment
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android NDK
         run: |
-          go version
-          go env GOOS GOARCH CGO_ENABLED
+          sdkmanager --install "ndk;27.2.12479018"
 
-      - name: Download Go dependencies
-        working-directory: masterdnsvpn
+      - name: Configure Android NDK
+        run: |
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Download dependencies
         run: go mod download
 
-      - name: Run upstream tests
-        working-directory: masterdnsvpn
-        run: go test ./...
-
       - name: Build Android client
-        working-directory: masterdnsvpn
         env:
           TARGET_ARCH: ${{ matrix.goarch }}
           TARGET_ARM: ${{ matrix.goarm }}
+          COMPILER: ${{ matrix.compiler }}
           OUTPUT_NAME: ${{ matrix.output }}
+          ANDROID_API: "24"
         run: |
           set -euo pipefail
 
-          mkdir -p ../dist
+          mkdir -p dist
+
+          NDK_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
 
           export GOOS=android
           export GOARCH="$TARGET_ARCH"
-          export CGO_ENABLED=0
+          export CGO_ENABLED=1
+
+          export CC="$NDK_BIN/$COMPILER"
 
           if [ "$TARGET_ARCH" = "arm" ]; then
             export GOARM="$TARGET_ARM"
           fi
 
+          if [ ! -x "$CC" ]; then
+            echo "Android compiler not found: $CC"
+            exit 1
+          fi
+
+          "$CC" --version
+
           go build \
             -trimpath \
             -buildvcs=false \
             -ldflags="-s -w" \
-            -o "../dist/$OUTPUT_NAME" \
+            -o "dist/$OUTPUT_NAME" \
             ./cmd/client
 
-      - name: Verify Android executable architecture
+      - name: Verify Android binary
         env:
           BINARY: dist/${{ matrix.output }}
           EXPECTED: ${{ matrix.expected_machine }}
@@ -94,16 +134,14 @@ jobs:
 
           test -s "$BINARY"
 
-          echo "Checking $BINARY"
           file "$BINARY"
-          readelf -h "$BINARY"
 
           readelf -h "$BINARY" |
             grep -q "Machine:.*$EXPECTED"
 
-          echo "Architecture verification passed."
+          echo "Android architecture verified."
 
-      - name: Calculate SHA256
+      - name: Generate SHA256 checksum
         run: |
           sha256sum dist/${{ matrix.output }} \
             > dist/${{ matrix.output }}.sha256
@@ -124,14 +162,14 @@ jobs:
     needs: build
 
     steps:
-      - name: Download architecture artifacts
+      - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
           pattern: masterdnsvpn-android-*
           path: dist
           merge-multiple: true
 
-      - name: Verify both binaries
+      - name: Verify both architectures
         run: |
           set -euo pipefail
 
@@ -144,11 +182,12 @@ jobs:
           readelf -h dist/masterdnsvpn-client-armeabi-v7a |
             grep -q "Machine:.*ARM"
 
-          echo "Both Android architectures verified."
+          echo "Both Android binaries passed verification."
 
       - name: Create distribution archive
         run: |
           cd dist
+
           zip masterdnsvpn-android-client-binaries.zip \
             masterdnsvpn-client-arm64-v8a \
             masterdnsvpn-client-arm64-v8a.sha256 \
